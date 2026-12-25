@@ -1,6 +1,6 @@
 # Project State
 
-Last updated: 2026-09-24
+Last updated: 2026-12-25
 
 This is the durable cross-session handover. It records current state, risks,
 blockers and the last validation run. The outstanding task list lives in
@@ -70,8 +70,10 @@ Present and unit/race tested:
   handshake yields a fresh SessionID+key, so no old packet decrypts).
 * `internal/exit` — the Stage-2 server exit engine (stdlib only): per-session
   tunnel-IP `Allocator`, inner-packet IPv4 parse, expiring `PathSet` of source
-  endpoints, and a `Router` (reverse-path filter on egress, return-path
-  duplication), plus a build-tagged Linux TUN device and a NAT/ip_forward health
+  endpoints (added only by an authenticated first copy, at most 4 per session
+  with the least recently seen displaced, new paths rate-limited; see
+  `docs/security/stage-2-session-security.md`), and a `Router` (reverse-path
+  filter on egress, return-path duplication), plus a build-tagged Linux TUN device and a NAT/ip_forward health
   check. Unit/race tested with fakes; cross-compiles for linux/arm64 and darwin.
 * `internal/paths` — Wi-Fi / Android USB tethering candidate classification from
   typed observations, with no hard-coded BSD interface names.
@@ -148,7 +150,7 @@ Built this cycle (all unit/race tested):
   ties it together: it demuxes ClientHello/CVD1 (`ClassifyDatagram`), terminates
   the handshake, decrypts+dedups the data plane, and exposes redacted data-path
   metrics (`gemina_handshakes_total`, `gemina_data_packets_total`,
-  `gemina_active_sessions`); source addresses are used only to reply, never
+  `gemina_active_sessions`, `gemina_return_paths_total`); source addresses are used only to reply, never
   logged. End-to-end tested.
 * `internal/entitlement` Stripe — `StripeProvider` (stdlib net/http, no SDK):
   checkout creation + real webhook signature verification (HMAC, constant-time,
@@ -277,6 +279,10 @@ Git remote: `origin` = `git@github.com:joanmarcriera/gemina.git`
   deduplicated server-side, verified with a timestamped capture. The earlier VCN
   block was a source-port-range misconfiguration (set to the listen port instead
   of "All"); fixed. See `docs/dev/gateway-deploy.md`.
+* Return paths (2026-12-25): a replayed datagram can no longer add a return
+  path, and a session holds at most 4. Still open: an on-path attacker who wins
+  a first-copy race can add addresses up to that cap, and nothing ends a session
+  on the exit yet. Return-path validation and session end are in `TASKS.md`.
 * Licence classifications are Stage 0 due-diligence records, not legal advice; no
   upstream source is approved for import.
 * Pre-merge CI gating is mostly done (2026-09-24): branch protection is

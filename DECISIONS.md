@@ -1,6 +1,6 @@
 # Decisions
 
-Last updated: 2026-11-17
+Last updated: 2026-12-25
 
 This file records material project decisions for continuity across Codex sessions. Formal ADRs still need to be created during Stage 0 where required by `docs/product/project-specification.md`.
 
@@ -810,3 +810,57 @@ Conditions for revisiting:
 
 Revisit if a third-party contribution, dependency or vendored file arrives that
 this licence cannot carry, or if a lawyer finds a gap in the commercial terms.
+
+## 2026-12-25: Add Return Paths Only From a First Copy, Capped and Rate-Limited
+
+Decision:
+
+The data gateway adds a client source address as a return path only for an
+authenticated first copy: a datagram whose packet number the session's replay
+window had never accepted. An authenticated duplicate may only keep a path that
+is already known fresh; a stale or rejected datagram never touches the return
+paths. Each session holds at most 4 fresh return paths, the least recently seen
+displaced first, and new paths are rate-limited per session (a burst of 4, then
+1 per second, GCRA). `gemina_return_paths_total{event}` counts the changes. The
+change is gateway-only: no wire-format or protocol change.
+
+Alternatives considered:
+
+* Keep adding a path for every authenticated datagram and only cap them.
+  Rejected: a captured datagram replayed from 4 new addresses would displace the
+  client's real paths and take all of its return traffic.
+* Let a duplicate add a path if it arrives soon after the first copy. Rejected:
+  the replay window keeps no arrival times, and a quick enough replay passes.
+* Tag each uplink's copy in the authenticated header, so the gateway can tell
+  the slower uplink's copy from a replay. Rejected for now: a wire-format change
+  for both sides, against ADR-0005's identical bytes over every path.
+* Validate each new path with a challenge answered over it before sending at
+  full rate (QUIC's path validation). Deferred, not rejected: it is the complete
+  fix and the follow-up, but it changes the protocol.
+
+Rationale:
+
+The packet number is authenticated, so "a number never accepted before" is the
+one property a replay cannot have. WireGuard follows the same rule when it
+roams (the endpoint moves only on an authenticated packet that passes the replay
+check), as does QUIC (an endpoint migrates only on its highest-numbered
+packet). The cap bounds amplification at once (one return packet reaches at
+most 4 addresses) and the rate limit bounds how fast the paths can move, while
+two uplinks that each change address once still fit.
+
+Consequences:
+
+* The slower uplink becomes a return path the first time one of its copies
+  arrives first, not on its first duplicate; its duplicates keep it fresh after
+  that. When the faster uplink fails, the slower one's next datagram is a first
+  copy, so it joins at once.
+* Residual risk: an on-path attacker who wins a first-copy race can still add
+  addresses, up to the cap and within the rate limit; a replayed duplicate sent
+  from a fresh path's address keeps that path fresh while its packet number is
+  in the replay window. See `docs/security/stage-2-session-security.md`.
+
+Conditions for revisiting:
+
+Revisit when return-path validation is designed (it closes the residual risk),
+if a session needs more than two uplinks, or if the metric shows genuine
+sessions hitting the cap or the rate limit.

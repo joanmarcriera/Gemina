@@ -30,6 +30,26 @@ Datagrams rejected before deduplication, by reason.
 |---|---|
 | `reason` | `short`, `bad-magic`, `unsupported-version`, `invalid-identity`, `other` |
 
+## Data gateway metrics (implemented, `GEMINA_GATEWAY_MODE=data`)
+
+Only the return-path series is listed here so far; the data gateway's other
+series are not yet documented in this file.
+
+### `gemina_return_paths_total` (counter)
+
+Changes to the sessions' return paths, the client addresses the exit sends
+return traffic to. Only an authenticated first copy can change them; see
+`docs/security/stage-2-session-security.md` ("Return-path registration").
+Refreshing a known path, the per-packet case, is not counted.
+
+| Label | Allowed values |
+|---|---|
+| `event` | `added`, `evicted` (a new path displaced the least recently seen one at the cap of 4 per session), `rate-limited` (a new path refused: more than 4 at once, or more than 1 a second after that) |
+
+A steady `rate-limited` rate, or `evicted` well above `added`, means a session
+is sending fresh traffic from far more addresses than two uplinks would: a
+misbehaving client or a leaked session key.
+
 ## Client metrics (planned — defined now, implemented with the macOS app)
 
 The app will expose the failover-survival view best seen client-side, using the

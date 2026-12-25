@@ -1,6 +1,6 @@
 # Tasks
 
-Last updated: 2026-09-25
+Last updated: 2026-12-25
 
 This file is the single ordered source of truth for outstanding work. Durable
 narrative history lives in `PROJECT_STATE.md` and Git; architectural choices live
@@ -292,6 +292,20 @@ evidence exist:
   returns `ErrSessionReused`, so a reused SessionID can never be rebound into a
   fresh session. Documented in `docs/security/stage-2-session-security.md`;
   covered by `TestAdmitterRejectsReusedSessionID`.
+* [x] Replay-safe return paths (2026-12-25, security review 2026-11-03): only an
+  authenticated first copy adds a return path, so a replayed datagram cannot
+  steer return traffic; at most 4 paths per session (least recently seen
+  displaced) and a per-session limit on new paths (burst 4, then 1 per second);
+  counted in `gemina_return_paths_total{event}`. Documented in
+  `docs/security/stage-2-session-security.md` ("Return-path registration").
+* [ ] Return-path validation: check a new address with a challenge answered over
+  it before sending to it at full rate, sending at most 3x the bytes received
+  from it meanwhile (as QUIC does, RFC 9000 §8). Protocol change; closes the
+  on-path first-copy race the item above leaves open.
+* [ ] End sessions on the exit too: forget the session's return paths and
+  release its tunnel-IP lease when it ends. Nothing calls `DataPlane.Forget` or
+  `Allocator.Release` in production yet, and `exit.PathSet` drops a session's
+  entries only when a return packet finds them all expired.
 
 ## Stage 0 hardening — carry-over, complete before the first Stage 1 *merge*
 

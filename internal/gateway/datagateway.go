@@ -26,12 +26,13 @@ const dataPath = "remote"
 // DataRecord is what the DataGateway decided about one datagram, for the caller
 // to act on (forward a delivered payload) and for logging.
 type DataRecord struct {
-	Kind      string             // client-hello | data | ping | unknown
-	Admitted  bool               // for a client-hello: was the session admitted
-	Deliver   bool               // for data: is this the first copy to forward
-	Payload   []byte             // for data: the decrypted payload when Deliver is true
-	SessionID protocol.SessionID // the session this datagram belongs to (zero if unknown)
-	TunnelIP  netip.Addr         // for an admitted client-hello with exit on: the leased tunnel IP
+	Kind      string               // client-hello | data | ping | unknown
+	Admitted  bool                 // for a client-hello: was the session admitted
+	Deliver   bool                 // for data: is this the first copy to forward
+	Payload   []byte               // for data: the decrypted payload when Deliver is true
+	Decision  dedup.ReplayDecision // for data: the replay-window verdict (ReplayInvalid if rejected)
+	SessionID protocol.SessionID   // the session this datagram belongs to (zero if unknown)
+	TunnelIP  netip.Addr           // for an admitted client-hello with exit on: the leased tunnel IP
 }
 
 // DataGateway is the real gateway: it terminates the authenticated handshake,
@@ -61,6 +62,7 @@ type DataGateway struct {
 	exitReturned       *metrics.CounterVec // gemina_exit_returned_total
 	exitReturnedBytes  *metrics.CounterVec // gemina_exit_returned_bytes_total
 	exitDropped        *metrics.CounterVec // gemina_exit_dropped_total{reason}
+	returnPaths        *metrics.CounterVec // gemina_return_paths_total{event}
 }
 
 // NewDataGateway builds a gateway with the given Ed25519 identity, entitlement
@@ -90,6 +92,8 @@ func NewDataGateway(identityPriv ed25519.PrivateKey, service *entitlement.Servic
 		exitReturned:       reg.Counter("gemina_exit_returned_total", "Return datagrams sent back to clients."),
 		exitReturnedBytes:  reg.Counter("gemina_exit_returned_bytes_total", "Return bytes sent back to clients."),
 		exitDropped:        reg.Counter("gemina_exit_dropped_total", "Exit-path drops by reason.", "reason"),
+		returnPaths: reg.Counter("gemina_return_paths_total",
+			"Return paths added, evicted or rate-limited, by event.", "event"),
 	}
 }
 
@@ -174,9 +178,9 @@ func (g *DataGateway) handleHandshake(datagram []byte) ([]byte, DataRecord) {
 }
 
 func (g *DataGateway) handleData(datagram []byte) DataRecord {
-	// Decode the session id first so callers (the Serve loop) can attribute the
-	// source endpoint even for a duplicate; a malformed or rejected datagram leaves
-	// it zero.
+	// Decode the session id first so the Serve loop can attribute an
+	// authenticated datagram (first copy, duplicate or stale) to its session; a
+	// malformed or rejected datagram leaves it zero.
 	id, _ := clientcore.SessionIDFromDatagram(datagram)
 
 	payload, decision, err := g.dataPlane.HandleClassified(datagram, dataPath)
@@ -186,16 +190,42 @@ func (g *DataGateway) handleData(datagram []byte) DataRecord {
 		// source as a return path, or one forged packet could steer a session.
 		return DataRecord{Kind: "data"}
 	}
+	rec := DataRecord{Kind: "data", Decision: decision, SessionID: id}
 	switch decision {
 	case dedup.ReplayFirstCopy:
 		g.dataPackets.Inc("first-copy")
-		return DataRecord{Kind: "data", Deliver: true, Payload: payload, SessionID: id}
+		rec.Deliver, rec.Payload = true, payload
 	case dedup.ReplayStale:
 		g.dataPackets.Inc("stale")
-		return DataRecord{Kind: "data", SessionID: id}
 	default: // ReplayDuplicate
 		g.dataPackets.Inc("duplicate")
-		return DataRecord{Kind: "data", SessionID: id}
+	}
+	return rec
+}
+
+// notePath updates the session's return paths from the source of one
+// authenticated data datagram. The replay window decides, not authentication
+// alone:
+//   - a first copy, whose packet number the window had never accepted, may add
+//     its source as a return path. A replay of a captured datagram can never be
+//     one, and forging a new packet number needs the session key;
+//   - an in-window duplicate may only keep an already known path fresh. It is
+//     usually the slower uplink's copy, but it is byte-identical to a replay, so
+//     it must not introduce a new address;
+//   - a stale datagram, below the window, never touches the return paths.
+//
+// The slower uplink therefore becomes a return path the first time one of its
+// copies arrives first, and its duplicates keep it fresh from then on. Every
+// change to the paths is counted by event; a refresh, the per-packet case, is
+// not.
+func (g *DataGateway) notePath(rec DataRecord, src netip.AddrPort) {
+	switch rec.Decision {
+	case dedup.ReplayFirstCopy:
+		if ev := g.exit.RecordPath(rec.SessionID, src); ev != exit.PathRefreshed {
+			g.returnPaths.Inc(ev.String())
+		}
+	case dedup.ReplayDuplicate:
+		g.exit.RefreshPath(rec.SessionID, src)
 	}
 }
 
@@ -238,11 +268,11 @@ func (g *DataGateway) Serve(ctx context.Context, conn net.PacketConn) error {
 		}
 
 		if g.exit != nil && rec.Kind == "data" && !rec.SessionID.IsZero() {
-			// Record every authenticated arriving path (first copy, duplicate or
-			// stale) so the return path duplicates across all of a client's active
-			// uplinks; handleData zeroes SessionID for rejected datagrams.
+			// Return traffic is duplicated to every uplink the session has
+			// proven with a first copy; see notePath for why a replay cannot add
+			// one. handleData zeroes SessionID for rejected datagrams.
 			if ap, ok := udpAddrPort(src); ok {
-				g.exit.RecordPath(rec.SessionID, ap)
+				g.notePath(rec, ap)
 			}
 			if rec.Deliver {
 				if err := g.exit.Egress(rec.SessionID, rec.Payload); err != nil &&
