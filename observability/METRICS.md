@@ -38,7 +38,8 @@ series are not yet documented in this file.
 ### `gemina_return_paths_total` (counter)
 
 Changes to the sessions' return paths, the client addresses the exit sends
-return traffic to. Only an authenticated first copy can change them.
+return traffic to. Only an authenticated first copy can change them; see
+`docs/security/stage-2-session-security.md` ("Return-path registration").
 Refreshing a known path, the per-packet case, is not counted.
 
 | Label | Allowed values |
