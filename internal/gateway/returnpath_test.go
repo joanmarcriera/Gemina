@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -156,6 +157,22 @@ func (h *exitHarness) settle(decision string, count int, via net.PacketConn) {
 	h.waitEgress(1)
 }
 
+// counter returns the value of one series of the gateway's metrics, or 0 if
+// the series was never written.
+func (h *exitHarness) counter(series string) int {
+	h.t.Helper()
+	for _, line := range strings.Split(h.dg.Metrics().Render(), "\n") {
+		if v, ok := strings.CutPrefix(line, series+" "); ok {
+			n, err := strconv.Atoi(v)
+			if err != nil {
+				h.t.Fatalf("series %s: %v", series, err)
+			}
+			return n
+		}
+	}
+	return 0
+}
+
 // hasPath reports whether sock's address is a fresh return path of the session.
 func (h *exitHarness) hasPath(sock net.PacketConn) bool {
 	addr := sock.LocalAddr().(*net.UDPAddr).AddrPort()
@@ -203,6 +220,9 @@ func TestReplayedDatagramDoesNotRegisterPath(t *testing.T) {
 			}
 			if !h.hasPath(client) || len(h.paths.Fresh(h.id)) != 1 {
 				t.Fatalf("return paths = %v, want only the genuine client", h.paths.Fresh(h.id))
+			}
+			if got := h.counter(`gemina_return_paths_total{event="added"}`); got != 1 {
+				t.Fatalf(`gemina_return_paths_total{event="added"} = %d, want 1 (the client)`, got)
 			}
 		})
 	}
@@ -252,6 +272,16 @@ func TestReturnPathsPerSessionAreCapped(t *testing.T) {
 
 	if got := len(h.paths.Fresh(h.id)); got > exit.MaxPathsPerSession {
 		t.Fatalf("session holds %d return paths, want at most %d", got, exit.MaxPathsPerSession)
+	}
+	// Each new source is counted once: the first MaxPathsPerSession fit, and
+	// every later one either displaces the least recently seen path or, when
+	// it comes within the add budget's interval, is rate-limited.
+	added := h.counter(`gemina_return_paths_total{event="added"}`)
+	evicted := h.counter(`gemina_return_paths_total{event="evicted"}`)
+	limited := h.counter(`gemina_return_paths_total{event="rate-limited"}`)
+	if added != exit.MaxPathsPerSession || evicted+limited != sources-exit.MaxPathsPerSession {
+		t.Fatalf("return-path events added=%d evicted=%d rate-limited=%d, want added=%d and %d others",
+			added, evicted, limited, exit.MaxPathsPerSession, sources-exit.MaxPathsPerSession)
 	}
 
 	// One packet back from the internet: count the copies the gateway sends.

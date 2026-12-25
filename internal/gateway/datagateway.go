@@ -62,6 +62,7 @@ type DataGateway struct {
 	exitReturned       *metrics.CounterVec // gemina_exit_returned_total
 	exitReturnedBytes  *metrics.CounterVec // gemina_exit_returned_bytes_total
 	exitDropped        *metrics.CounterVec // gemina_exit_dropped_total{reason}
+	returnPaths        *metrics.CounterVec // gemina_return_paths_total{event}
 }
 
 // NewDataGateway builds a gateway with the given Ed25519 identity, entitlement
@@ -91,6 +92,8 @@ func NewDataGateway(identityPriv ed25519.PrivateKey, service *entitlement.Servic
 		exitReturned:       reg.Counter("gemina_exit_returned_total", "Return datagrams sent back to clients."),
 		exitReturnedBytes:  reg.Counter("gemina_exit_returned_bytes_total", "Return bytes sent back to clients."),
 		exitDropped:        reg.Counter("gemina_exit_dropped_total", "Exit-path drops by reason.", "reason"),
+		returnPaths: reg.Counter("gemina_return_paths_total",
+			"Return paths added, evicted or rate-limited, by event.", "event"),
 	}
 }
 
@@ -212,11 +215,15 @@ func (g *DataGateway) handleData(datagram []byte) DataRecord {
 //   - a stale datagram, below the window, never touches the return paths.
 //
 // The slower uplink therefore becomes a return path the first time one of its
-// copies arrives first, and its duplicates keep it fresh from then on.
+// copies arrives first, and its duplicates keep it fresh from then on. Every
+// change to the paths is counted by event; a refresh, the per-packet case, is
+// not.
 func (g *DataGateway) notePath(rec DataRecord, src netip.AddrPort) {
 	switch rec.Decision {
 	case dedup.ReplayFirstCopy:
-		g.exit.RecordPath(rec.SessionID, src)
+		if ev := g.exit.RecordPath(rec.SessionID, src); ev != exit.PathRefreshed {
+			g.returnPaths.Inc(ev.String())
+		}
 	case dedup.ReplayDuplicate:
 		g.exit.RefreshPath(rec.SessionID, src)
 	}

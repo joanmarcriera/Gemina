@@ -315,6 +315,22 @@ func TestPathSetExpiryKeepsTheAddBudget(t *testing.T) {
 	}
 }
 
+// TestPathEventLabels pins the tokens gemina_return_paths_total uses as its
+// event label; observability/METRICS.md lists them as the allowed values.
+func TestPathEventLabels(t *testing.T) {
+	for ev, want := range map[PathEvent]string{
+		PathRefreshed:   "refreshed",
+		PathAdded:       "added",
+		PathEvicted:     "evicted",
+		PathRateLimited: "rate-limited",
+		PathEvent(255):  "unknown",
+	} {
+		if got := ev.String(); got != want {
+			t.Errorf("PathEvent(%d).String() = %q, want %q", ev, got, want)
+		}
+	}
+}
+
 func containsAddrPort(list []netip.AddrPort, want netip.AddrPort) bool {
 	for _, a := range list {
 		if a == want {
