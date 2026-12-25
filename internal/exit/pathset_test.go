@@ -237,6 +237,84 @@ func TestPathSetExpiredPathsHoldNoPlace(t *testing.T) {
 	}
 }
 
+// TestPathSetRateLimitsNewPaths: a session may add pathAddBurst new paths at
+// once, then one per pathAddInterval. A source over the limit is not added and
+// displaces nothing, so rotating through addresses cannot churn the return
+// paths faster than that. Refreshing a known path is never limited.
+func TestPathSetRateLimitsNewPaths(t *testing.T) {
+	now := time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC)
+	ps := newTestPathSet(time.Minute, func() time.Time { return now })
+	id := testSessionID(1)
+	ep := func(i int) netip.AddrPort {
+		return netip.AddrPortFrom(netip.AddrFrom4([4]byte{198, 51, 100, byte(i)}), 51820) // TEST-NET-2
+	}
+
+	for i := 1; i <= pathAddBurst; i++ {
+		if got := ps.Record(id, ep(i)); got != PathAdded {
+			t.Fatalf("burst Record(ep(%d)) = %v, want %v", i, got, PathAdded)
+		}
+	}
+	over := pathAddBurst + 1
+	if got := ps.Record(id, ep(over)); got != PathRateLimited {
+		t.Fatalf("Record past the burst = %v, want %v", got, PathRateLimited)
+	}
+	if fresh := ps.Fresh(id); containsAddrPort(fresh, ep(over)) || len(fresh) != pathAddBurst {
+		t.Fatalf("Fresh = %v, want the rate-limited source left out and nothing displaced", fresh)
+	}
+	if got := ps.Record(id, ep(2)); got != PathRefreshed {
+		t.Fatalf("Record of a known path while limited = %v, want %v", got, PathRefreshed)
+	}
+	if !ps.Refresh(id, ep(3)) {
+		t.Fatal("Refresh of a known path failed while limited")
+	}
+
+	now = now.Add(pathAddInterval) // one more new path is due
+	if got := ps.Record(id, ep(over)); got != PathEvicted {
+		t.Fatalf("Record one interval later = %v, want %v", got, PathEvicted)
+	}
+	if got := ps.Record(id, ep(over+1)); got != PathRateLimited {
+		t.Fatalf("second new path in the same interval = %v, want %v", got, PathRateLimited)
+	}
+
+	// After pathAddBurst quiet intervals the whole burst is available again.
+	now = now.Add(pathAddBurst * pathAddInterval)
+	for i := 1; i <= pathAddBurst; i++ {
+		if got := ps.Record(id, ep(100+i)); got == PathRateLimited {
+			t.Fatalf("new path %d of a restored burst was rate-limited", i)
+		}
+	}
+	if got := ps.Record(id, ep(200)); got != PathRateLimited {
+		t.Fatalf("Record past the restored burst = %v, want %v", got, PathRateLimited)
+	}
+}
+
+// TestPathSetExpiryKeepsTheAddBudget: letting every path expire must not reset
+// a session's add budget. Fresh forgets an empty session only once its budget
+// is full again, or a TTL shorter than the burst window would lift the limit.
+func TestPathSetExpiryKeepsTheAddBudget(t *testing.T) {
+	now := time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC)
+	ttl := pathAddInterval // shorter than the burst window
+	ps := newTestPathSet(ttl, func() time.Time { return now })
+	id := testSessionID(1)
+	ep := func(i int) netip.AddrPort {
+		return netip.AddrPortFrom(netip.AddrFrom4([4]byte{203, 0, 113, byte(i)}), 51820) // TEST-NET-3
+	}
+
+	for i := 1; i <= pathAddBurst; i++ {
+		ps.Record(id, ep(i))
+	}
+	now = now.Add(ttl + pathAddInterval/2) // every path expired; budget not yet refilled
+	if fresh := ps.Fresh(id); fresh != nil {
+		t.Fatalf("Fresh = %v, want none after expiry", fresh)
+	}
+	if got := ps.Record(id, ep(10)); got != PathAdded {
+		t.Fatalf("first new path after expiry = %v, want %v", got, PathAdded)
+	}
+	if got := ps.Record(id, ep(11)); got != PathRateLimited {
+		t.Fatalf("second new path after expiry = %v, want %v (the budget was reset)", got, PathRateLimited)
+	}
+}
+
 func containsAddrPort(list []netip.AddrPort, want netip.AddrPort) bool {
 	for _, a := range list {
 		if a == want {
@@ -250,4 +328,26 @@ func newTestPathSet(ttl time.Duration, clock func() time.Time) *PathSet {
 	ps := NewPathSet(ttl)
 	ps.now = clock
 	return ps
+}
+
+// BenchmarkPathSetRecordKnownPath measures the per-packet case: every first
+// copy calls Record, and in steady state its source is already one of the
+// session's paths (two uplinks here), so Record only refreshes it. It should
+// not allocate.
+func BenchmarkPathSetRecordKnownPath(b *testing.B) {
+	ps := NewPathSet(time.Minute)
+	id := testSessionID(1)
+	uplinks := [2]netip.AddrPort{
+		netip.MustParseAddrPort("192.0.2.1:51820"),   // TEST-NET-1
+		netip.MustParseAddrPort("198.51.100.1:4500"), // TEST-NET-2
+	}
+	for _, ep := range uplinks {
+		ps.Record(id, ep)
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		ps.Record(id, uplinks[i&1])
+	}
 }
