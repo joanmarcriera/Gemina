@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/netip"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -232,5 +233,52 @@ func TestSlowerUplinkJoinsOnItsFirstFreshCopy(t *testing.T) {
 	h.settle("duplicate", 2, fast)
 	if !h.hasPath(slow) || !h.hasPath(fast) {
 		t.Fatalf("return paths = %v, want both uplinks once each delivered a first copy", h.paths.Fresh(h.id))
+	}
+}
+
+// TestReturnPathsPerSessionAreCapped: a session sending fresh datagrams from
+// many source addresses (a malicious client, or anyone holding its key) must not
+// make the gateway copy each return packet to all of them. One return packet
+// may reach at most exit.MaxPathsPerSession addresses.
+func TestReturnPathsPerSessionAreCapped(t *testing.T) {
+	const sources = 10
+	h := newExitHarness(t)
+	socks := make([]net.PacketConn, sources)
+	for i := range socks {
+		socks[i] = h.socket()
+		h.send(socks[i], h.datagram())
+	}
+	h.waitEgress(sources)
+
+	if got := len(h.paths.Fresh(h.id)); got > exit.MaxPathsPerSession {
+		t.Fatalf("session holds %d return paths, want at most %d", got, exit.MaxPathsPerSession)
+	}
+
+	// One packet back from the internet: count the copies the gateway sends.
+	h.dev.inject <- craftIPv4(peerAddr, h.tunnelIP, []byte("return"))
+	var (
+		wg     sync.WaitGroup
+		mu     sync.Mutex
+		copies int
+	)
+	for _, s := range socks {
+		wg.Add(1)
+		go func(s net.PacketConn) {
+			defer wg.Done()
+			buf := make([]byte, 2048)
+			_ = s.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
+			if _, _, err := s.ReadFrom(buf); err == nil {
+				mu.Lock()
+				copies++
+				mu.Unlock()
+			}
+		}(s)
+	}
+	wg.Wait()
+	if copies == 0 {
+		t.Fatal("the return packet reached no path")
+	}
+	if copies > exit.MaxPathsPerSession {
+		t.Fatalf("one return packet was sent to %d addresses, want at most %d", copies, exit.MaxPathsPerSession)
 	}
 }

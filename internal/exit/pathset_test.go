@@ -159,6 +159,93 @@ func TestPathSetRefreshNeverAddsAPath(t *testing.T) {
 	}
 }
 
+// TestPathSetCapsPathsPerSession: however many source addresses send a session
+// fresh datagrams, the session keeps at most MaxPathsPerSession return paths,
+// and the one displaced is the least recently seen. Without the cap, every
+// address becomes a path and each return packet is copied to all of them.
+func TestPathSetCapsPathsPerSession(t *testing.T) {
+	const sources = 10
+	now := time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC)
+	ps := newTestPathSet(time.Minute, func() time.Time { return now })
+	id := testSessionID(1)
+	ep := func(i int) netip.AddrPort {
+		return netip.AddrPortFrom(netip.AddrFrom4([4]byte{192, 0, 2, byte(i)}), 51820) // TEST-NET-1
+	}
+
+	for i := 1; i <= sources; i++ {
+		want := PathAdded
+		if i > MaxPathsPerSession {
+			want = PathEvicted
+		}
+		if got := ps.Record(id, ep(i)); got != want {
+			t.Fatalf("Record(ep(%d)) = %v, want %v", i, got, want)
+		}
+		now = now.Add(time.Second) // one new path per second
+	}
+	fresh := ps.Fresh(id)
+	if len(fresh) != MaxPathsPerSession {
+		t.Fatalf("Fresh returned %d paths, want %d (the cap)", len(fresh), MaxPathsPerSession)
+	}
+	oldest := sources - MaxPathsPerSession + 1 // the least recently seen path kept
+	for i := oldest; i <= sources; i++ {
+		if !containsAddrPort(fresh, ep(i)) {
+			t.Fatalf("Fresh = %v, want the %d most recently seen paths", fresh, MaxPathsPerSession)
+		}
+	}
+
+	// Seeing the oldest again makes the next one the least recently seen: it
+	// is the one a new path displaces.
+	if got := ps.Record(id, ep(oldest)); got != PathRefreshed {
+		t.Fatalf("Record of a known path = %v, want %v", got, PathRefreshed)
+	}
+	now = now.Add(time.Second)
+	if got := ps.Record(id, ep(sources+1)); got != PathEvicted {
+		t.Fatalf("Record of a new path in a full session = %v, want %v", got, PathEvicted)
+	}
+	fresh = ps.Fresh(id)
+	if containsAddrPort(fresh, ep(oldest+1)) || !containsAddrPort(fresh, ep(oldest)) ||
+		!containsAddrPort(fresh, ep(sources+1)) || len(fresh) != MaxPathsPerSession {
+		t.Fatalf("Fresh = %v, want ep(%d) displaced and ep(%d), ep(%d) kept",
+			fresh, oldest+1, oldest, sources+1)
+	}
+}
+
+// TestPathSetExpiredPathsHoldNoPlace: a path past its TTL does not count
+// towards the cap, so a session whose old paths expired adds a new one without
+// displacing anything, and an expired path that is seen again is a new path.
+func TestPathSetExpiredPathsHoldNoPlace(t *testing.T) {
+	now := time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC)
+	ttl := 30 * time.Second
+	ps := newTestPathSet(ttl, func() time.Time { return now })
+	id := testSessionID(1)
+	ep := func(i int) netip.AddrPort {
+		return netip.AddrPortFrom(netip.AddrFrom4([4]byte{203, 0, 113, byte(i)}), 4500) // TEST-NET-3
+	}
+
+	for i := 1; i <= MaxPathsPerSession; i++ {
+		ps.Record(id, ep(i))
+	}
+	now = now.Add(ttl + time.Second) // every path has expired
+	if got := ps.Record(id, ep(1)); got != PathAdded {
+		t.Fatalf("Record of an expired path = %v, want %v", got, PathAdded)
+	}
+	if got := ps.Record(id, ep(100)); got != PathAdded {
+		t.Fatalf("Record of a new path after expiry = %v, want %v", got, PathAdded)
+	}
+	if fresh := ps.Fresh(id); len(fresh) != 2 {
+		t.Fatalf("Fresh = %v, want only the two paths seen since expiry", fresh)
+	}
+}
+
+func containsAddrPort(list []netip.AddrPort, want netip.AddrPort) bool {
+	for _, a := range list {
+		if a == want {
+			return true
+		}
+	}
+	return false
+}
+
 func newTestPathSet(ttl time.Duration, clock func() time.Time) *PathSet {
 	ps := NewPathSet(ttl)
 	ps.now = clock

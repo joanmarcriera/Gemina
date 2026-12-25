@@ -96,11 +96,13 @@ func (r *Router) Lease(id protocol.SessionID) (netip.Addr, error) {
 	return r.alloc.Allocate(id)
 }
 
-// RecordPath notes addr as a source endpoint for id. The receive loop calls it
-// for an authenticated first copy only (a packet number the replay window had
-// never accepted), so replaying a captured datagram can never add a path.
-func (r *Router) RecordPath(id protocol.SessionID, addr netip.AddrPort) {
-	r.paths.Record(id, addr)
+// RecordPath notes addr as a source endpoint for id and reports what it did
+// (see PathSet.Record: at most MaxPathsPerSession paths, the least recently
+// seen displaced first). The receive loop calls it for an authenticated first
+// copy only (a packet number the replay window had never accepted), so
+// replaying a captured datagram can never add a path.
+func (r *Router) RecordPath(id protocol.SessionID, addr netip.AddrPort) PathEvent {
+	return r.paths.Record(id, addr)
 }
 
 // RefreshPath keeps addr fresh if it is already a return path for id, and
