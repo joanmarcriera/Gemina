@@ -119,6 +119,46 @@ func TestPathSetUnknownSessionReturnsNil(t *testing.T) {
 	}
 }
 
+// TestPathSetRefreshNeverAddsAPath: Refresh, all an authenticated duplicate may
+// do, keeps a known path fresh but never adds an unknown address and never
+// revives an expired path. A duplicate is byte-identical to a replay.
+func TestPathSetRefreshNeverAddsAPath(t *testing.T) {
+	now := time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC)
+	ttl := 30 * time.Second
+	ps := newTestPathSet(ttl, func() time.Time { return now })
+	id := testSessionID(1)
+	known := netip.MustParseAddrPort("192.0.2.1:51820")     // TEST-NET-1
+	unknown := netip.MustParseAddrPort("198.51.100.1:4500") // TEST-NET-2
+
+	if ps.Refresh(id, known) {
+		t.Fatal("Refresh succeeded for a session with no paths")
+	}
+	ps.Record(id, known)
+	if ps.Refresh(id, unknown) {
+		t.Fatal("Refresh reported an unknown address as a path")
+	}
+	if fresh := ps.Fresh(id); len(fresh) != 1 || fresh[0] != known {
+		t.Fatalf("Fresh = %v after refreshing an unknown address, want only %v", fresh, known)
+	}
+
+	now = now.Add(25 * time.Second)
+	if !ps.Refresh(id, known) {
+		t.Fatal("Refresh did not find a known, fresh path")
+	}
+	now = now.Add(20 * time.Second) // 45 s after Record, 20 s after Refresh
+	if fresh := ps.Fresh(id); len(fresh) != 1 {
+		t.Fatalf("Fresh = %v, want %v kept alive by Refresh", fresh, known)
+	}
+
+	now = now.Add(ttl + time.Second) // past the TTL since the last Refresh
+	if ps.Refresh(id, known) {
+		t.Fatal("Refresh revived an expired path")
+	}
+	if fresh := ps.Fresh(id); len(fresh) != 0 {
+		t.Fatalf("Fresh = %v after expiry, want none", fresh)
+	}
+}
+
 func newTestPathSet(ttl time.Duration, clock func() time.Time) *PathSet {
 	ps := NewPathSet(ttl)
 	ps.now = clock

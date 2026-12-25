@@ -49,6 +49,8 @@ func NewPathSet(ttl time.Duration) *PathSet {
 
 // Record marks addr as a recently-seen source endpoint for id. If addr is
 // already known for id its timestamp is refreshed; otherwise it is appended.
+// The gateway calls it only for an authenticated first copy; a duplicate may
+// only Refresh a path that is already known.
 func (ps *PathSet) Record(id protocol.SessionID, addr netip.AddrPort) {
 	ps.mu.Lock()
 	defer ps.mu.Unlock()
@@ -63,6 +65,27 @@ func (ps *PathSet) Record(id protocol.SessionID, addr netip.AddrPort) {
 		}
 	}
 	ps.paths[id] = append(entries, pathEntry{addr: addr, lastSeen: now})
+}
+
+// Refresh moves the last-seen time of addr if it is already a fresh path for
+// id, and reports whether it was. It never adds a path and never revives an
+// expired one. The gateway calls it for an authenticated duplicate: the copies
+// of a packet are byte-identical, so a duplicate cannot be told apart from a
+// replay and may keep a known path alive but must not introduce a new address.
+func (ps *PathSet) Refresh(id protocol.SessionID, addr netip.AddrPort) bool {
+	ps.mu.Lock()
+	defer ps.mu.Unlock()
+
+	now := ps.now()
+	cutoff := now.Add(-ps.ttl)
+	entries := ps.paths[id]
+	for i := range entries {
+		if entries[i].addr == addr && entries[i].lastSeen.After(cutoff) {
+			entries[i].lastSeen = now
+			return true
+		}
+	}
+	return false
 }
 
 // Fresh returns all source endpoints for id that have been seen within the TTL.

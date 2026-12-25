@@ -96,10 +96,18 @@ func (r *Router) Lease(id protocol.SessionID) (netip.Addr, error) {
 	return r.alloc.Allocate(id)
 }
 
-// RecordPath notes addr as a source endpoint for id. Called by the receive
-// loop each time a datagram arrives so the return path stays current.
+// RecordPath notes addr as a source endpoint for id. The receive loop calls it
+// for an authenticated first copy only (a packet number the replay window had
+// never accepted), so replaying a captured datagram can never add a path.
 func (r *Router) RecordPath(id protocol.SessionID, addr netip.AddrPort) {
 	r.paths.Record(id, addr)
+}
+
+// RefreshPath keeps addr fresh if it is already a return path for id, and
+// reports whether it was; it never adds one. The receive loop calls it for an
+// authenticated in-window duplicate, usually the slower uplink's copy.
+func (r *Router) RefreshPath(id protocol.SessionID, addr netip.AddrPort) bool {
+	return r.paths.Refresh(id, addr)
 }
 
 // Egress applies the reverse-path filter and, if it passes, writes innerPacket
